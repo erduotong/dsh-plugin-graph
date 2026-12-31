@@ -4,11 +4,10 @@
  * repulsion, edge springs, weak centering, velocity damping with alpha decay —
  * kept entirely in this file. Interactions: drag nodes (reheats the
  * simulation), drag the canvas to pan, wheel to zoom around the cursor, and
- * Obsidian-style hover highlighting of a node and its incident edges. Purely
- * presentational: nodes carry no navigation behavior.
+ * hover highlighting or a persistent one-hop selection.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react'
 import css from './ForceGraph.module.css'
 
 /** One input node: identity plus the visual facts the renderer needs. */
@@ -65,6 +64,9 @@ export interface ForceGraphProps {
   onExpand?: () => void
   /** Accessible label for the expand button. */
   expandLabel?: string
+  /** A new request recenters even if the user revisits the same node after panning. */
+  focus?: { id: string | null }
+  onSelect?: (id: string) => void
   /** Renders a hover info box next to a node; returns null to show nothing. */
   renderInfo?: (node: ForceGraphNode) => ReactNode
 }
@@ -80,6 +82,7 @@ const MIN_ALPHA = 0.04
 const SUBSTEPS = 1
 const MIN_ZOOM = 0.25
 const MAX_ZOOM = 3
+const FOCUS_ZOOM = 1.6
 
 /** Edge-kind → CSS module class (flat CSS-modules exports, so a lookup map). */
 const EDGE_CLASS: Record<ForceGraphEdge['kind'], string> = {
@@ -165,26 +168,55 @@ function clampZoom(k: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, k))
 }
 
+/** Keep the original scale when possible, but include nodes that drifted off canvas. */
+export function graphView(
+  nodes: Pick<SimNode, 'x' | 'y' | 'r'>[],
+  { w, h }: { w: number; h: number },
+  selected?: Pick<SimNode, 'x' | 'y'>,
+): { x: number; y: number; k: number } {
+  if (!w || !h) return { x: 0, y: 0, k: 1 }
+  const center = (x: number, y: number, k: number) => ({ x: w / 2 - x * k, y: h / 2 - y * k, k })
+  if (selected) return center(selected.x, selected.y, FOCUS_ZOOM)
+  let left = 0, top = 0, right = w, bottom = h
+  for (const node of nodes) {
+    const pad = node.r + 16
+    left = Math.min(left, node.x - pad)
+    right = Math.max(right, node.x + pad)
+    top = Math.min(top, node.y - pad)
+    bottom = Math.max(bottom, node.y + pad)
+  }
+  return center((left + right) / 2, (top + bottom) / 2, Math.min(w / (right - left), h / (bottom - top)))
+}
+
 /** Render the force-directed graph canvas. */
-export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel = 'Expand', renderInfo }: ForceGraphProps): ReactNode {
+export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel = 'Expand', focus, onSelect, renderInfo }: ForceGraphProps): ReactNode {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const svgRef = useRef<SVGSVGElement | null>(null)
   const [size, setSize] = useState({ w: 0, h: 0 })
   const sizeRef = useRef(size)
   sizeRef.current = size
 
-  const [view, setView] = useState({ x: 0, y: 0, k: 1 })
+  // Follow the moving target until the user drags or zooms. Searching never
+  // restarts the simulation or changes a node's world coordinates.
+  const simRef = useRef<SimNode[]>([])
+  const selected = focus?.id == null ? undefined : simRef.current.find(node => node.id === focus.id)
+  const [manualView, setView] = useState<ReturnType<typeof graphView> | null>(null)
+  const view = manualView ?? graphView(simRef.current, size, selected)
   const viewRef = useRef(view)
   viewRef.current = view
 
-  const simRef = useRef<SimNode[]>([])
   const edgeRef = useRef<SimEdge[]>([])
   const alphaRef = useRef(1)
   const rafRef = useRef(0)
   const runningRef = useRef(false)
-  const dragRef = useRef<{ index: number; mode: 'node' | 'pan'; startX: number; startY: number; viewX: number; viewY: number } | null>(null)
+  const dragRef = useRef<{ index: number; mode: 'node' | 'pan'; moved: boolean; startX: number; startY: number; viewX: number; viewY: number } | null>(null)
   const [hover, setHover] = useState<string | null>(null)
   const [, setFrame] = useState(0)
+
+  useLayoutEffect(() => {
+    setView(null)
+    setHover(null)
+  }, [focus])
 
   /** Start (or resume) the rAF simulation loop until alpha decays. */
   const startSim = useCallback((): void => {
@@ -249,12 +281,16 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
     simRef.current = sim
     edgeRef.current = simEdges
     alphaRef.current = 1
-    setView({ x: 0, y: 0, k: 1 })
+    setView(null)
+    dragRef.current = null
     setHover(null)
     startSim()
   }, [nodes, edges, size.w, size.h, startSim])
 
-  useEffect(() => () => cancelAnimationFrame(rafRef.current), [])
+  useEffect(() => () => {
+    cancelAnimationFrame(rafRef.current)
+    runningRef.current = false
+  }, [])
 
   /** Pointer → world coordinates (undo pan/zoom), plus raw screen coords. */
   const toWorld = useCallback((event: PointerEvent<SVGSVGElement>) => {
@@ -274,22 +310,18 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
     const margin = Math.max(10, 14 / v.k)
     const sim = simRef.current
     let hit = -1
+    let nearest = Infinity
     for (let i = sim.length - 1; i >= 0; i--) {
       const node = sim[i]
       const dx = node.x - x
       const dy = node.y - y
-      if (dx * dx + dy * dy <= (node.r + margin) * (node.r + margin)) {
+      const distance = dx * dx + dy * dy
+      if (distance < nearest && distance <= (node.r + margin) ** 2) {
         hit = i
-        break
+        nearest = distance
       }
     }
-    if (hit >= 0) {
-      dragRef.current = { index: hit, mode: 'node', startX: sx, startY: sy, viewX: v.x, viewY: v.y }
-      alphaRef.current = Math.max(alphaRef.current, 0.65)
-      startSim()
-    } else {
-      dragRef.current = { index: -1, mode: 'pan', startX: sx, startY: sy, viewX: v.x, viewY: v.y }
-    }
+    dragRef.current = { index: hit, mode: hit >= 0 ? 'node' : 'pan', moved: false, startX: sx, startY: sy, viewX: v.x, viewY: v.y }
     event.currentTarget.setPointerCapture(event.pointerId)
     setHover(null)
   }
@@ -298,6 +330,11 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
     const drag = dragRef.current
     if (drag === null) return
     const { x, y, sx, sy } = toWorld(event)
+    if (!drag.moved) {
+      if (Math.hypot(sx - drag.startX, sy - drag.startY) < 4) return
+      drag.moved = true
+      setView(viewRef.current)
+    }
     if (drag.mode === 'node') {
       const node = simRef.current[drag.index]
       if (node !== undefined) {
@@ -314,8 +351,13 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
     }
   }
 
-  const handlePointerUp = (): void => {
+  const handlePointerUp = (event: PointerEvent<SVGSVGElement>): void => {
+    const drag = dragRef.current
     dragRef.current = null
+    if (event.type === 'pointerup' && drag?.mode === 'node' && !drag.moved) {
+      const node = simRef.current[drag.index]
+      if (node !== undefined) onSelect?.(node.id)
+    }
   }
 
   /** Non-passive wheel zoom around the cursor (React's onWheel is passive). */
@@ -351,8 +393,9 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
     return map
   }, [edges])
 
-  const hoverNeighbors = hover === null ? null : adjacency.get(hover)
-  const isRelated = (id: string): boolean => hover === null || id === hover || hoverNeighbors?.has(id) === true
+  const activeId = selected?.id ?? hover
+  const neighbors = activeId === null ? undefined : adjacency.get(activeId)
+  const isRelated = (id: string): boolean => activeId === null || id === activeId || neighbors?.has(id) === true
 
   if (nodes.length === 0) return <p className={css.empty}>—</p>
 
@@ -362,7 +405,7 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
 
   // Screen position of the hovered node (viewBox maps 1:1 to the container),
   // used to anchor the info box next to it.
-  const hoveredSim = hover === null ? undefined : sim.find(node => node.id === hover)
+  const hoveredSim = selected ?? (hover === null ? undefined : sim.find(node => node.id === hover))
   const hoverScreen = hoveredSim === undefined ? null : {
     x: v.x + hoveredSim.x * v.k,
     y: v.y + hoveredSim.y * v.k,
@@ -373,6 +416,7 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
     <div ref={wrapRef} className={css.canvas} style={{ height }}>
       <svg
         ref={svgRef}
+        tabIndex={-1}
         className={css.svg}
         viewBox={`0 0 ${size.w} ${size.h}`}
         onPointerDown={handlePointerDown}
@@ -387,8 +431,8 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
             const a = sim[edge.source]
             const b = sim[edge.target]
             if (a === undefined || b === undefined) return null
-            const dimmed = hover !== null && !isRelated(a.id) && !isRelated(b.id)
-            const active = hover !== null && (a.id === hover || b.id === hover)
+            const active = a.id === activeId || b.id === activeId
+            const dimmed = selected ? !active : !isRelated(a.id) && !isRelated(b.id)
             return (
               <line
                 key={i}
@@ -403,8 +447,8 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
             )
           })}
           {sim.map(node => {
-            const dimmed = hover !== null && !isRelated(node.id)
-            const active = hover === node.id
+            const dimmed = !isRelated(node.id)
+            const active = activeId === node.id
             const shape = node.kind === 'slot' ? (
               <rect
                 x={-node.r}
@@ -426,6 +470,7 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
                 onPointerLeave={() => setHover(current => current === node.id ? null : current)}
               >
                 <title>{node.id}</title>
+                {node === selected && <circle className={css.focusRing} r={node.r + 4} />}
                 {shape}
                 {(showLabels || active) && (
                   <text className={css.label} y={node.r + 11} textAnchor="middle">{node.label}</text>
@@ -459,7 +504,7 @@ export function ForceGraph({ nodes, edges, height = 520, onExpand, expandLabel =
       {hoverScreen !== null && renderInfo !== undefined && hoveredSim !== undefined && (
         <div
           className={css.infoBox}
-          style={{
+          style={selected ? { left: 10, bottom: 10, transform: 'none' } : {
             left: infoRight ? undefined : hoverScreen.x + 14,
             right: infoRight ? size.w - hoverScreen.x + 14 : undefined,
             top: hoverScreen.y,
