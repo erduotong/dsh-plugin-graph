@@ -115,6 +115,21 @@ export function shortName(id: string): string {
   return unscoped.replace(/^cordis:/, '')
 }
 
+/** Keep full identities and graph order even when two packages share a label. */
+export function findGraphNodes(nodes: GraphVizNode[], query: string): GraphVizNode[] {
+  const term = query.trim().toLowerCase()
+  return term === '' ? [] : nodes.filter(node =>
+    node.id.toLowerCase().includes(term) || node.label.toLowerCase().includes(term))
+}
+
+/** Enter/Down advances, Up goes backwards. An absent selection starts at either end. */
+export function stepGraphMatch(matches: GraphVizNode[], selected: string | null, direction: 1 | -1): string | null {
+  if (matches.length === 0) return null
+  const index = matches.findIndex(node => node.id === selected)
+  const start = index < 0 && direction === -1 ? 0 : index
+  return matches[(start + direction + matches.length) % matches.length].id
+}
+
 /**
  * Build the force-directed graph payload from the assembled model: one node
  * per plugin and per slot, with inject edges (plugin → dependency), declares

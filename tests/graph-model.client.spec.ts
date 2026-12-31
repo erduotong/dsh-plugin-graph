@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { LiveCompositionNode, LiveSlotNode } from '@deepseek-ai/dsh-client-ui-slots'
-import { buildPluginGraph, buildVisualGraph, shortName } from '../src/client/graph-model.ts'
+import { buildPluginGraph, buildVisualGraph, findGraphNodes, shortName, stepGraphMatch } from '../src/client/graph-model.ts'
 import type { BootGraphWire } from '../src/client/graph-model.ts'
 
 function slot(name: string, registrants: string[], declaredBy?: string, children: LiveSlotNode[] = []): LiveSlotNode {
@@ -26,6 +26,33 @@ describe('shortName', () => {
     expect(shortName('@deepseek-ai/dsh-client-ui-goal')).toBe('dsh-client-ui-goal')
     expect(shortName('@deepseek-ai/cordis')).toBe('cordis')
     expect(shortName('react')).toBe('react')
+  })
+})
+
+describe('graph search', () => {
+  const graph = buildPluginGraph({ entries: [
+    { id: '@demo/plugin-inventory' },
+    { id: '@other/plugin-inventory' },
+  ] }, [slot('settings.panel', ['@demo/plugin-inventory'])])
+  const { nodes } = buildVisualGraph(graph)
+
+  it('matches scoped names, short names and slot keys without collapsing duplicate labels', () => {
+    expect(findGraphNodes(nodes, '  @OTHER/PLUGIN  ').map(n => n.id)).toEqual(['@other/plugin-inventory'])
+    expect(findGraphNodes(nodes, 'inventory').map(n => n.id)).toEqual(['@demo/plugin-inventory', '@other/plugin-inventory'])
+    expect(findGraphNodes(nodes, 'settings.panel')).toMatchObject([{ id: 'settings.panel', kind: 'slot', degree: 1 }])
+    expect(findGraphNodes(nodes, '  ')).toEqual([])
+    expect(findGraphNodes(nodes, '.*')).toEqual([])
+  })
+
+  it('cycles in both directions and starts over when the selection no longer matches', () => {
+    const matches = findGraphNodes(nodes, 'plugin-inventory')
+    const [first, last] = matches
+    expect(stepGraphMatch(matches, null, 1)).toBe(first.id)
+    expect(stepGraphMatch(matches, first.id, 1)).toBe(last.id)
+    expect(stepGraphMatch(matches, last.id, 1)).toBe(first.id)
+    expect(stepGraphMatch(matches, first.id, -1)).toBe(last.id)
+    expect(stepGraphMatch(matches, 'settings.panel', -1)).toBe(last.id)
+    expect(stepGraphMatch([], null, 1)).toBeNull()
   })
 })
 
